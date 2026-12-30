@@ -87,11 +87,11 @@ public:
 	template<MMU_ACCESS_DIRECTION DIR>
 	FORCEINLINE bool Cached(u32 addr)
 	{
-		u32 blockMasked = addr & BLOCKMASK;
-		if(blockMasked == m_cacheCache)
+		// The set index alone aliases lines with different tags.
+		const u32 line = addr & (TAGMASK | BLOCKMASK);
+		if(line == m_cacheCache)
 			return true;
-		else
-			return this->CachedInternal<DIR>(addr, blockMasked);
+		return this->CachedInternal<DIR>(line);
 	}
 	
 	void Reset()
@@ -129,17 +129,17 @@ public:
 
 private:
 	template<MMU_ACCESS_DIRECTION DIR>
-	bool CachedInternal(u32 addr, u32 blockMasked)
+	bool CachedInternal(u32 line)
 	{
-		u32 blockIndex = blockMasked >> BLOCKSIZESHIFT;
+		u32 blockIndex = (line & BLOCKMASK) >> BLOCKSIZESHIFT;
 		CacheBlock& block = m_blocks[blockIndex];
-		addr &= TAGMASK;
+		const u32 addr = line & TAGMASK;
 
 		for(int way = 0; way < ASSOCIATIVITY; way++)
 			if(addr == block.tag[way])
 			{
 				// found it, already allocated
-				m_cacheCache = blockMasked;
+				m_cacheCache = line;
 				return true;
 			}
 		if(DIR == MMU_AD_READ)
@@ -147,7 +147,7 @@ private:
 			// TODO: support other allocation orders?
 			block.tag[block.nextWay++] = addr;
 			block.nextWay %= ASSOCIATIVITY;
-			m_cacheCache = blockMasked;
+			m_cacheCache = line;
 		}
 		return false;
 	}
@@ -192,7 +192,7 @@ class FetchAccessUnit
 {
 public:
 	template<int READSIZE, MMU_ACCESS_DIRECTION DIRECTION, bool TIMING>
-	FORCEINLINE u32 Fetch(u32 address)
+	FORCEINLINE u32 Fetch(u32 address, bool singleStore = false)
 	{
 		#ifdef ACCOUNT_FOR_CODE_FETCH_CYCLES
 		const bool prohibit = TIMING;
@@ -208,7 +208,8 @@ public:
 		u32 time = _MMU_accesstime<PROCNUM, AT, READSIZE, DIRECTION,TIMING>(address,
 #ifdef ACCOUNT_FOR_NON_SEQUENTIAL_ACCESS
 			(TIMING?
-				(address == (m_lastAddress + (READSIZE>>3)))
+				// Adjacent STR instructions are not a single STM burst.
+				(!singleStore && address == (m_lastAddress + (READSIZE>>3)))
 				:true
 			)
 #else
@@ -304,19 +305,15 @@ FORCEINLINE u32 _MMU_accesstime(u32 addr, bool sequential)
 			cached = MMU_timing.arm9dataCache.Cached<DIRECTION>(addr);
 		if(cached)
 			return MC;
-		u32 c;
-		if(sequential && AT==MMU_AT_DATA)
-			c = M16; // bonus for sequential data access
-		else if(DIRECTION == MMU_AD_READ)
-			c = M16 * 5;
-		else
-			c = M16 * 2; // should be 4, but write buffer isn't emulated yet.
-		if(DIRECTION == MMU_AD_READ)
-		{
-			// cache miss while reading means it has to fill a whole cache line
-			// by reading 32 bytes...
-			c += 8 * M32*2;
-		}
+		// GBATEK, DS Memory Timings: a main RAM line fill takes 23 bus
+		// clocks, independent of the width of the triggering load/fetch.
+		// Writes do not allocate. Without a write buffer model, estimate
+		// the first store at 10 ARM9 cycles (byte/halfword) or 13 (word).
+		// These are effective costs calibrated against DQ IX timing, not
+		// measured bus latencies. Subsequent burst beats pay only M16.
+		const u32 lineFill = 23 * M32;
+		const u32 firstStore = (READSIZE == 32) ? 13 : 10;
+		const u32 c = DIRECTION == MMU_AD_READ ? lineFill : (sequential ? M16 : firstStore);
 
 		if(CheckDebugEvent(DEBUG_EVENT_CACHE_MISS))
 		{
@@ -365,10 +362,10 @@ FORCEINLINE u32 _MMU_accesstime(u32 addr, bool sequential)
 // to be used to calculate the memCycles argument for MMU_aluMemCycles.
 // this may have side effects, so don't call it more than necessary.
 template<int PROCNUM, int READSIZE, MMU_ACCESS_DIRECTION DIRECTION, bool TIMING>
-FORCEINLINE u32 MMU_memAccessCycles(u32 addr)
+FORCEINLINE u32 MMU_memAccessCycles(u32 addr, bool singleStore = false)
 {
 	if(TIMING)
-		return MMU_timing.armDataFetch<PROCNUM>().template Fetch<READSIZE,DIRECTION,true>((addr)&(~((READSIZE>>3)-1)));
+		return MMU_timing.armDataFetch<PROCNUM>().template Fetch<READSIZE,DIRECTION,true>((addr)&(~((READSIZE>>3)-1)), singleStore);
 	else
 		return MMU_timing.armDataFetch<PROCNUM>().template Fetch<READSIZE,DIRECTION,false>((addr)&(~((READSIZE>>3)-1)));
 }
@@ -425,7 +422,8 @@ FORCEINLINE u32 MMU_aluMemAccessCycles(u32 aluCycles, u32 addr)
 {
 	u32 memCycles;
 	if(USE_TIMING())
-		memCycles = MMU_memAccessCycles<PROCNUM,READSIZE,DIRECTION,true>(addr);
+		memCycles = MMU_memAccessCycles<PROCNUM,READSIZE,DIRECTION,true>(addr,
+			PROCNUM == ARMCPU_ARM9 && DIRECTION == MMU_AD_WRITE && (addr >> 24) == 0x02);
 	else memCycles = MMU_memAccessCycles<PROCNUM,READSIZE,DIRECTION,false>(addr);
 	return MMU_aluMemCycles<PROCNUM>(aluCycles, memCycles);
 }
