@@ -2511,8 +2511,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_SWP(const u32 i)
 	WRITE32(cpu->mem_if->data, adr, cpu->R[REG_POS(i,0)]);
 	cpu->R[REG_POS(i,12)] = tmp;
 	
-	 u32 c = MMU_memAccessCycles<PROCNUM,32,MMU_AD_READ>(adr);
-	 c += MMU_memAccessCycles<PROCNUM,32,MMU_AD_WRITE>(adr);
+	const u32 c = MMU_swapCycles<PROCNUM,32>(adr);
 	return MMU_aluMemCycles<PROCNUM>(4, c);
 }
 
@@ -2523,8 +2522,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_SWPB(const u32 i)
 	WRITE8(cpu->mem_if->data, adr, (u8)(cpu->R[REG_POS(i,0)]&0xFF));
 	cpu->R[REG_POS(i,12)] = tmp;
 
-	 u32 c = MMU_memAccessCycles<PROCNUM,8,MMU_AD_READ>(adr);
-	 c += MMU_memAccessCycles<PROCNUM,8,MMU_AD_WRITE>(adr);
+	const u32 c = MMU_swapCycles<PROCNUM,8>(adr);
 	return MMU_aluMemCycles<PROCNUM>(4, c);
 }
 
@@ -6207,7 +6205,14 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_MCR(const u32 i)
 		return 2;
 	}
 
-	armcp15_moveARM2CP(&cp15, cpu->R[REG_POS(i, 12)], REG_POS(i, 16), REG_POS(i, 0), (i>>21)&0x7, (i>>5)&0x7);
+	const u32 value = cpu->R[REG_POS(i, 12)];
+	armcp15_moveARM2CP(&cp15, value, REG_POS(i, 16), REG_POS(i, 0), (i>>21)&0x7, (i>>5)&0x7);
+	if (PROCNUM == ARMCPU_ARM9 && UseArm9WriteBuffer() && cpu->CPSR.bits.mode != USR &&
+		REG_POS(i, 16) == 7 && ((i >> 21) & 7) == 0)
+	{
+		MMU_timing.dataCycles = MMU_timing.CacheOperation(value, REG_POS(i, 0), (i >> 5) & 7);
+		return 2 + MMU_timing.dataCycles;
+	}
 
 	return 2;
 }

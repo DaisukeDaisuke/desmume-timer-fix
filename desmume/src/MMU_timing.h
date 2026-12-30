@@ -29,6 +29,7 @@
 #include "debug.h"
 #include "NDSSystem.h"
 #include "emufile.h"
+#include "arm946_write_buffer.h"
 
 ////////////////////////////////////////////////////////////////
 // MEMORY TIMING ACCURACY CONFIGURATION
@@ -57,6 +58,10 @@
 	// enables simulation of cache hits and cache misses.
 #define ENABLE_CACHE_CONTROLLER_EMULATION
 
+	// Experimental ARM946E-S main RAM bus / write FIFO (interpreter only).
+	// Requires the cache controller. See tools/ds_tests/timing/README.md.
+//#define ENABLE_ARM9_WRITE_BUFFER
+
 #endif //ENABLE_ADVANCED_TIMING
 
 //
@@ -70,6 +75,18 @@ FORCEINLINE bool USE_TIMING() {
 #endif
 }
 
+
+FORCEINLINE bool UseArm9WriteBuffer()
+{
+#if defined(ENABLE_ARM9_WRITE_BUFFER) && defined(ENABLE_CACHE_CONTROLLER_EMULATION)
+#ifdef HAVE_JIT
+	if (CommonSettings.use_jit) return false; // JIT batches or skips individual beats
+#endif
+	return USE_TIMING();
+#else
+	return false;
+#endif
+}
 
 enum MMU_ACCESS_DIRECTION
 {
@@ -85,13 +102,13 @@ class CacheController
 {
 public:
 	template<MMU_ACCESS_DIRECTION DIR>
-	FORCEINLINE bool Cached(u32 addr)
+	FORCEINLINE bool Cached(u32 addr, u32 *dirty = NULL)
 	{
 		// The set index alone aliases lines with different tags.
 		const u32 line = addr & (TAGMASK | BLOCKMASK);
-		if(line == m_cacheCache)
+		if(line == m_cacheCache && !(DIR == MMU_AD_WRITE && dirty))
 			return true;
-		return this->CachedInternal<DIR>(line);
+		return this->CachedInternal<DIR>(addr, dirty);
 	}
 	
 	void Reset()
@@ -117,20 +134,60 @@ public:
 	}
 	bool loadstate(EMUFILE &is, int version)
 	{
-		is.read_32LE(m_cacheCache);
+		if (!is.read_32LE(m_cacheCache)) return false;
 		for (int i = 0; i < NUMBLOCKS; i++)
 		{
+			// Pre-v9 states have no dirty bits.
+			m_blocks[i].Reset();
 			for (int j = 0; j < ASSOCIATIVITY; j++)
-				is.read_32LE(m_blocks[i].tag[j]);
-			is.read_32LE(m_blocks[i].nextWay);
+				if (!is.read_32LE(m_blocks[i].tag[j])) return false;
+			if (!is.read_32LE(m_blocks[i].nextWay) || m_blocks[i].nextWay >= ASSOCIATIVITY) return false;
+		}
+		return true;
+	}
+
+	// CP15 c7 selects a line by address or by set and way (DDI 0201D, 2.3).
+	u32 Maintain(u32 value, bool byIndex, bool invalidate)
+	{
+		CacheBlock &block = m_blocks[(value & BLOCKMASK) >> BLOCKSIZESHIFT];
+		for (unsigned way = 0; way < ASSOCIATIVITY; ++way)
+		{
+			if (byIndex ? way != (value >> (32 - ASSOCIATIVESHIFT)) : block.tag[way] != (value & TAGMASK))
+				continue;
+			u32 dirty = block.dirty[way];
+			block.dirty[way] = 0;
+			if (invalidate)
+			{
+				block.tag[way] = 0;
+				m_cacheCache = ~0;
+			}
+			return dirty;
+		}
+		return 0;
+	}
+
+	void SaveDirty(EMUFILE &os) const
+	{
+		for (int i = 0; i < NUMBLOCKS; ++i)
+			os.fwrite(m_blocks[i].dirty, ASSOCIATIVITY);
+	}
+
+	bool LoadDirty(EMUFILE &is)
+	{
+		for (int i = 0; i < NUMBLOCKS; ++i)
+		{
+			if (is.fread(m_blocks[i].dirty, ASSOCIATIVITY) != ASSOCIATIVITY) return false;
+			for (int j = 0; j < ASSOCIATIVITY; ++j)
+				if (m_blocks[i].dirty[j] > 3) return false;
 		}
 		return true;
 	}
 
 private:
 	template<MMU_ACCESS_DIRECTION DIR>
-	bool CachedInternal(u32 line)
+	bool CachedInternal(u32 address, u32 *dirty)
 	{
+		const u32 line = address & (TAGMASK | BLOCKMASK);
 		u32 blockIndex = (line & BLOCKMASK) >> BLOCKSIZESHIFT;
 		CacheBlock& block = m_blocks[blockIndex];
 		const u32 addr = line & TAGMASK;
@@ -138,13 +195,17 @@ private:
 		for(int way = 0; way < ASSOCIATIVITY; way++)
 			if(addr == block.tag[way])
 			{
-				// found it, already allocated
+				// Write-back hits dirty only the addressed half of the line.
+				if (DIR == MMU_AD_WRITE && dirty)
+					block.dirty[way] |= (address & (BLOCKSIZE / 2)) ? 2 : 1;
 				m_cacheCache = line;
 				return true;
 			}
 		if(DIR == MMU_AD_READ)
 		{
 			// TODO: support other allocation orders?
+			if (dirty) *dirty = block.dirty[block.nextWay];
+			block.dirty[block.nextWay] = 0;
 			block.tag[block.nextWay++] = addr;
 			block.nextWay %= ASSOCIATIVITY;
 			m_cacheCache = line;
@@ -167,11 +228,13 @@ private:
 	struct CacheBlock
 	{
 		u32 tag [ASSOCIATIVITY];
+		u8 dirty[ASSOCIATIVITY];
 		u32 nextWay;
 
 		void Reset()
 		{
 			nextWay = 0;
+			std::fill(dirty, dirty + ASSOCIATIVITY, 0);
 			for(int way = 0; way < ASSOCIATIVITY; way++)
 				tag[way] = 0;
 		}
@@ -254,6 +317,14 @@ struct MMU_struct_timing
 	CacheController<13,2,5> arm9codeCache; // 8192 bytes, 4-way associative, 32-byte blocks
 	CacheController<12,2,5> arm9dataCache; // 4096 bytes, 4-way associative, 32-byte blocks
 
+	ARM946WriteBuffer writeBuffer;
+	// Intra-instruction state only. The interpreter executes STM/PUSH in
+	// a loop without advancing nds_timer between register transfers.
+	u32 dataCycles, lastBeat;
+	bool lastWrite, swapping;
+	u32 MainRamCycles(u32 addr, bool code, bool write, unsigned bits);
+	u32 CacheOperation(u32 value, unsigned crm, unsigned op);
+
 	// technically part of armcpu_t, but that struct isn't templated on PROCNUM
 	FetchAccessUnit<0,MMU_AT_CODE> arm9codeFetch;
 	FetchAccessUnit<0,MMU_AT_DATA> arm9dataFetch;
@@ -293,10 +364,12 @@ FORCEINLINE u32 _MMU_accesstime(u32 addr, bool sequential)
 		return MC; // DTCM
 #endif
 
-	// for now, assume the cache is always enabled for all of main memory
+	// Main RAM. The legacy path assumes that the cache is always enabled.
 	if(AT != MMU_AT_DMA && TIMING && PROCNUM==ARMCPU_ARM9 && (addr & 0x0F000000) == 0x02000000)
 	{
 #ifdef ENABLE_CACHE_CONTROLLER_EMULATION
+		if (UseArm9WriteBuffer())
+			return MMU_timing.MainRamCycles(addr, AT == MMU_AT_CODE, DIRECTION == MMU_AD_WRITE, READSIZE);
 		bool cached = false;
 		if(AT==MMU_AT_CODE)
 			cached = MMU_timing.arm9codeCache.Cached<DIRECTION>(addr);
@@ -373,6 +446,17 @@ FORCEINLINE u32 MMU_memAccessCycles(u32 addr)
 		return MMU_memAccessCycles<PROCNUM,READSIZE,DIRECTION,false>(addr);
 }
 
+// Both halves of an NCB swap must use NCNB timing (DDI 0201D, ch. 6).
+template<int PROCNUM, int BITS>
+FORCEINLINE u32 MMU_swapCycles(u32 addr)
+{
+	if (PROCNUM == ARMCPU_ARM9 && UseArm9WriteBuffer()) MMU_timing.swapping = true;
+	u32 cycles = MMU_memAccessCycles<PROCNUM,BITS,MMU_AD_READ>(addr);
+	cycles += MMU_memAccessCycles<PROCNUM,BITS,MMU_AD_WRITE>(addr);
+	if (PROCNUM == ARMCPU_ARM9 && UseArm9WriteBuffer()) MMU_timing.swapping = false;
+	return cycles;
+}
+
 // calculates the cycle time of a single code fetch in the FETCH stage
 // to be used to calculate the fetchCycles argument for MMU_fetchExecuteCycles.
 // this may have side effects, so don't call it more than necessary.
@@ -433,6 +517,9 @@ FORCEINLINE u32 MMU_fetchExecuteCycles(u32 executeCycles, u32 fetchCycles)
 	#else
 	const bool allow = false;
 	#endif
+
+	if (PROCNUM == ARMCPU_ARM9 && UseArm9WriteBuffer())
+		MMU_timing.dataCycles = 0; // next instruction starts a new burst
 
 	if(USE_TIMING() && allow)
 	{

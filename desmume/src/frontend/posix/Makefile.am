@@ -37,7 +37,7 @@ libdesmume_a_SOURCES = \
 	../../readwrite.cpp ../../readwrite.h \
 	../../wifi.cpp ../../wifi.h \
 	../../mic.h \
-	../../MMU.cpp ../../MMU.h ../../MMU_timing.h ../../NDSSystem.cpp ../../NDSSystem.h ../../registers.h \
+	../../MMU.cpp ../../MMU.h ../../MMU_timing.h ../../arm946_write_buffer.h ../../NDSSystem.cpp ../../NDSSystem.h ../../registers.h \
 	../../ROMReader.cpp ../../ROMReader.h \
 	../../render3D.cpp ../../render3D.h \
 	../../rtc.cpp ../../rtc.h \

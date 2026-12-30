@@ -165,6 +165,98 @@ MMU_struct MMU;
 MMU_struct_new MMU_new;
 MMU_struct_timing MMU_timing;
 
+// ARM946E-S TRM ch. 4: the highest numbered matching MPU region wins.
+// Return its bit in CP15 c2/c3, or zero for an unprotected access.
+static u32 arm9RegionBit(u32 addr)
+{
+	if (!(cp15.ctrl & 1)) return 0;
+	for (int i = 7; i >= 0; --i)
+	{
+		const u32 region = cp15.protectBaseSize[i];
+		if (!(region & 1)) continue;
+		const unsigned shift = ((region >> 1) & 31) + 1;
+		if (shift == 32 || (shift >= 12 && (region >> shift) == (addr >> shift)))
+			return 1u << i;
+	}
+	return 0;
+}
+
+u32 MMU_struct_timing::MainRamCycles(u32 addr, bool code, bool write, unsigned bits)
+{
+	const u32 region = arm9RegionBit(addr);
+	const bool cacheable = code ? ((cp15.ctrl & 0x1000) && (cp15.ICConfig & region))
+	                            : ((cp15.ctrl & 4) && (cp15.DCConfig & region));
+	const bool bufferable = (cp15.writeBuffCtrl & region) && (cacheable || !swapping);
+	const u64 now = nds_timer + dataCycles;
+	u32 dirty = 0;
+	bool hit = false;
+	if (cacheable)
+	{
+		if (code) hit = arm9codeCache.Cached<MMU_AD_READ>(addr);
+		else if (write) hit = arm9dataCache.Cached<MMU_AD_WRITE>(addr, bufferable ? &dirty : NULL);
+		else hit = arm9dataCache.Cached<MMU_AD_READ>(addr, &dirty);
+		if (!hit && CheckDebugEvent(DEBUG_EVENT_CACHE_MISS))
+		{
+			DebugEventData.addr = addr;
+			DebugEventData.size = bits;
+			HandleDebugEvent(DEBUG_EVENT_CACHE_MISS);
+		}
+	}
+
+	// Instruction fetches bypass the FIFO, but two main RAM transactions
+	// cannot overlap. The pipeline combines fetch and execute using max().
+	const u32 fill = 23 * 2;
+	if (code) return hit ? 1 : dataCycles + writeBuffer.Bypass(now, cacheable ? fill : 18);
+
+	// Only successive beats of this instruction can share an address.
+	// STMDB/PUSH are walked in reverse order by the interpreter. AHB bursts
+	// restart at 1 KiB boundaries, even within the same protection region.
+	const bool sequential = dataCycles && write == lastWrite && bits == 32 &&
+		((addr ^ lastBeat) < 1024) && (addr == lastBeat + 4 || addr + 4 == lastBeat);
+	lastWrite = write;
+	lastBeat = addr;
+	u32 cycles;
+	if (hit && (!write || bufferable))
+	{
+		lastBeat = ~0u; // no bus beat on a read hit or a write-back hit
+		cycles = 1;
+	}
+	else if (write && (cacheable || bufferable))
+	{
+		// WT hits, WT/WB misses and NCB stores. NCB swaps use NCNB.
+		cycles = writeBuffer.Store(now, bits == 32, sequential);
+	}
+	else if (cacheable)
+	{
+		// A dirty victim goes through the FIFO before the D-cache fill.
+		if (dirty) writeBuffer.WriteBack(now, dirty);
+		cycles = writeBuffer.Drain(now) + fill;
+	}
+	else
+	{
+		// GBATEK: uncached NDS9 data reads pay one extra bus clock.
+		const u32 bus = ARM946WriteBuffer::RamCycles(bits == 32, sequential) + (!write && !sequential ? 2 : 0);
+		cycles = (write || bufferable) ? writeBuffer.Drain(now) + bus : writeBuffer.Bypass(now, bus);
+	}
+	dataCycles += cycles;
+	return cycles;
+}
+
+u32 MMU_struct_timing::CacheOperation(u32 value, unsigned crm, unsigned op)
+{
+	if (crm == 10 && op == 4) return writeBuffer.Drain(nds_timer);
+	if (crm == 5 && op == 0) arm9codeCache.Reset();
+	if (crm == 5 && op == 1) arm9codeCache.Maintain(value, false, true);
+	if (crm == 6 && op == 0) arm9dataCache.Reset();
+	if (crm == 6 && op == 1) arm9dataCache.Maintain(value, false, true);
+	if ((crm == 10 || crm == 14) && (op == 1 || op == 2))
+	{
+		const u32 dirty = arm9dataCache.Maintain(value, op == 2, crm == 14);
+		if (dirty) return writeBuffer.WriteBack(nds_timer, dirty);
+	}
+	return 0;
+}
+
 u8 * MMU_struct::MMU_MEM[2][256] = {
 	//arm9
 	{
@@ -1034,6 +1126,9 @@ void MMU_Reset()
 	MMU_timing.arm9dataFetch.Reset();
 	MMU_timing.arm9codeCache.Reset();
 	MMU_timing.arm9dataCache.Reset();
+	MMU_timing.writeBuffer.Reset();
+	MMU_timing.dataCycles = 0;
+	MMU_timing.swapping = false;
 }
 
 void SetupMMU(bool debugConsole, bool dsi) {

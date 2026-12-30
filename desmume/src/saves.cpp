@@ -593,7 +593,7 @@ static void s_slot2_savestate(EMUFILE &os)
 
 static void mmu_savestate(EMUFILE &os)
 {
-	u32 version = 8;
+	u32 version = UseArm9WriteBuffer() ? 9 : 8;
 	os.write_32LE(version);
 	
 	//version 2:
@@ -611,6 +611,11 @@ static void mmu_savestate(EMUFILE &os)
 	MMU_timing.arm7dataFetch.savestate(os, version);
 	MMU_timing.arm9codeCache.savestate(os, version);
 	MMU_timing.arm9dataCache.savestate(os, version);
+	if (version >= 9)
+	{
+		MMU_timing.arm9dataCache.SaveDirty(os);
+		MMU_timing.writeBuffer.Save(os);
+	}
 
 	//version 4:
 	MMU_new.sqrt.savestate(os);
@@ -692,6 +697,12 @@ static bool mmu_loadstate(EMUFILE &is, int size)
 	ok &= MMU_timing.arm7dataFetch.loadstate(is, version);
 	ok &= MMU_timing.arm9codeCache.loadstate(is, version);
 	ok &= MMU_timing.arm9dataCache.loadstate(is, version);
+	MMU_timing.dataCycles = 0;
+	MMU_timing.writeBuffer.Reset();
+	if (version >= 9)
+	{
+		if (!MMU_timing.arm9dataCache.LoadDirty(is) || !MMU_timing.writeBuffer.Load(is)) return false;
+	}
 
 	if (version < 4) return ok;
 
