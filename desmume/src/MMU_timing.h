@@ -87,11 +87,11 @@ public:
 	template<MMU_ACCESS_DIRECTION DIR>
 	FORCEINLINE bool Cached(u32 addr)
 	{
-		u32 blockMasked = addr & BLOCKMASK;
-		if(blockMasked == m_cacheCache)
+		// The set index alone aliases lines with different tags.
+		const u32 line = addr & (TAGMASK | BLOCKMASK);
+		if(line == m_cacheCache)
 			return true;
-		else
-			return this->CachedInternal<DIR>(addr, blockMasked);
+		return this->CachedInternal<DIR>(line);
 	}
 	
 	void Reset()
@@ -129,17 +129,17 @@ public:
 
 private:
 	template<MMU_ACCESS_DIRECTION DIR>
-	bool CachedInternal(u32 addr, u32 blockMasked)
+	bool CachedInternal(u32 line)
 	{
-		u32 blockIndex = blockMasked >> BLOCKSIZESHIFT;
+		u32 blockIndex = (line & BLOCKMASK) >> BLOCKSIZESHIFT;
 		CacheBlock& block = m_blocks[blockIndex];
-		addr &= TAGMASK;
+		const u32 addr = line & TAGMASK;
 
 		for(int way = 0; way < ASSOCIATIVITY; way++)
 			if(addr == block.tag[way])
 			{
 				// found it, already allocated
-				m_cacheCache = blockMasked;
+				m_cacheCache = line;
 				return true;
 			}
 		if(DIR == MMU_AD_READ)
@@ -147,7 +147,7 @@ private:
 			// TODO: support other allocation orders?
 			block.tag[block.nextWay++] = addr;
 			block.nextWay %= ASSOCIATIVITY;
-			m_cacheCache = blockMasked;
+			m_cacheCache = line;
 		}
 		return false;
 	}
@@ -304,19 +304,10 @@ FORCEINLINE u32 _MMU_accesstime(u32 addr, bool sequential)
 			cached = MMU_timing.arm9dataCache.Cached<DIRECTION>(addr);
 		if(cached)
 			return MC;
-		u32 c;
-		if(sequential && AT==MMU_AT_DATA)
-			c = M16; // bonus for sequential data access
-		else if(DIRECTION == MMU_AD_READ)
-			c = M16 * 5;
-		else
-			c = M16 * 2; // should be 4, but write buffer isn't emulated yet.
-		if(DIRECTION == MMU_AD_READ)
-		{
-			// cache miss while reading means it has to fill a whole cache line
-			// by reading 32 bytes...
-			c += 8 * M32*2;
-		}
+		// GBATEK, DS Memory Timings: a main RAM line fill takes 23 bus
+		// clocks, independent of the width of the triggering load/fetch.
+		// Writes do not allocate; keep the existing store timing.
+		const u32 c = DIRECTION == MMU_AD_READ ? 23 * M32 : (sequential ? M16 : M16 * 2);
 
 		if(CheckDebugEvent(DEBUG_EVENT_CACHE_MISS))
 		{
