@@ -1889,66 +1889,42 @@ static INLINE u16 read_timer(int proc, int timerIndex)
 	if(!MMU.timerON[proc][timerIndex])
 		return MMU.timer[proc][timerIndex];
 
-	//for unchained timers, we do not keep the timer up to date. its value will need to be calculated here
-	s32 diff = (s32)(nds.timerCycle[proc][timerIndex] - nds_timer);
-	assert(diff>=0);
-	if(diff<0) 
-		printf("NEW EMULOOP BAD NEWS PLEASE REPORT: TIME READ DIFF < 0 (%d) (%d) (%d)\n",diff,timerIndex,MMU.timerMODE[proc][timerIndex]);
-	
-	s32 units = diff / (1<<MMU.timerMODE[proc][timerIndex]);
-	s32 ret;
+	// timerCycle is the first cycle of the next period. A partial tick
+	// still counts towards the distance to overflow, an exact edge does not.
+	const u64 deadline = nds.timerCycle[proc][timerIndex];
+	const int shift = MMU.timerMODE[proc][timerIndex];
+	if (nds_timer < deadline)
+		return (u16)(0xFFFF - ((deadline - nds_timer - 1) >> shift));
 
-	if(units==65536)
-		ret = 0; //I'm not sure why this is happening...
-		//whichever instruction setup this counter should advance nds_timer (I think?) and the division should truncate down to 65535 immediately
-	else if(units>65536) {
-		printf("NEW EMULOOP BAD NEWS PLEASE REPORT: UNITS %d:%d = %d\n",proc,timerIndex,units);
-		ret = 0;
-	}
-	else ret = 65535 - units;
-
-	return ret;
+	// A debugger can sample at a hardware boundary before the sequencer
+	// delivers the IRQ. Do not mutate the pending event on a read.
+	const u32 reload = MMU.timerReload[proc][timerIndex];
+	return (u16)(reload + (((nds_timer - deadline) >> shift) % (0x10000 - reload)));
 }
 
 static INLINE void write_timer(int proc, int timerIndex, u16 val)
 {
-#if 0
-	int mask		= ((val&0x80)>>7) << timerIndex;
-	MMU.CheckTimers = (MMU.CheckTimers & (~mask)) | mask;
-#endif
+	// nds_timer runs at twice the timer input clock. TM0 has no cascade input.
+	static const int shifts[] = { 1, 7, 9, 11 };
+	const int mode = (timerIndex != 0 && (val & 4)) ? 0xFFFF : shifts[val & 3];
+	const bool running = MMU.timerON[proc][timerIndex] != 0;
+	const bool start = (val & 0x80) != 0;
+	const bool changeClock = MMU.timerMODE[proc][timerIndex] != mode;
 
-	if(val&0x80)
+	// Only a rising enable edge loads the latch. A control write that
+	// merely toggles IRQ must preserve even the fractional prescaler phase.
+	if (!running && start)
 		MMU.timer[proc][timerIndex] = MMU.timerReload[proc][timerIndex];
-	else
-	{
-		if(MMU.timerON[proc][timerIndex])
-			//read the timer value one last time
-			MMU.timer[proc][timerIndex] = read_timer(proc,timerIndex);
-	}
+	else if (running && (!start || changeClock))
+		MMU.timer[proc][timerIndex] = read_timer(proc, timerIndex);
 
 	MMU.timerON[proc][timerIndex] = val & 0x80;
-
-	switch(val&7)
+	MMU.timerMODE[proc][timerIndex] = mode;
+	if (start && mode != 0xFFFF && (!running || changeClock))
 	{
-		case 0 :
-			MMU.timerMODE[proc][timerIndex] = 0+1;
-			break;
-		case 1 :
-			MMU.timerMODE[proc][timerIndex] = 6+1;
-			break;
-		case 2 :
-			MMU.timerMODE[proc][timerIndex] = 8+1;
-			break;
-		case 3 :
-			MMU.timerMODE[proc][timerIndex] = 10+1;
-			break;
-		default :
-			MMU.timerMODE[proc][timerIndex] = 0xFFFF;
-			break;
+		const u64 remain = 0x10000 - MMU.timer[proc][timerIndex];
+		nds.timerCycle[proc][timerIndex] = nds_timer + (remain << mode);
 	}
-
-	int remain = 65536 - MMU.timerReload[proc][timerIndex];
-	nds.timerCycle[proc][timerIndex] = nds_timer + (remain<<MMU.timerMODE[proc][timerIndex]);
 
 	T1WriteWord(MMU.MMU_MEM[proc][0x40], 0x102+timerIndex*4, val);
 	NDS_RescheduleTimers();
@@ -5499,7 +5475,7 @@ u32 DESMUME_FASTCALL _MMU_ARM9_read32(u32 adr)
 			case REG_TM2CNTL :
 			case REG_TM3CNTL :
 				{
-					u32 hi = T1ReadWord(MMU.ARM9_REG, (adr + 2) & 0xFF);
+					const u32 hi = T1ReadWord(MMU.ARM9_REG, (adr + 2) & 0xFFF);
 					return (hi<<16)|read_timer(ARMCPU_ARM9,(adr&0xF)>>2);
 				}	
 
@@ -6168,8 +6144,8 @@ u32 DESMUME_FASTCALL _MMU_ARM7_read32(u32 adr)
 			case REG_TM2CNTL :
 			case REG_TM3CNTL :
 				{
-					u32 hi = T1ReadWord(MMU.ARM9_REG, (adr + 2) & 0xFF);
-					return (hi<<16)|read_timer(ARMCPU_ARM9,(adr&0xF)>>2);
+					const u32 hi = T1ReadWord(MMU.ARM7_REG, (adr + 2) & 0xFFF);
+					return (hi<<16)|read_timer(ARMCPU_ARM7,(adr&0xF)>>2);
 				}	
 
 			//case REG_GCROMCTRL:

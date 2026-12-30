@@ -1047,48 +1047,33 @@ template<int procnum, int num> struct TSequenceItem_Timer : public TSequenceItem
 	{
 		IF_DEVELOPER(DEBUG_statistics.sequencerExecutionCounters[13+procnum*4+num]++);
 		u8* regs = procnum==0?MMU.ARM9_REG:MMU.ARM7_REG;
-		bool first = true;
-		//we'll need to check chained timers..
-		for(int i=num;i<4;i++)
+		// A CPU instruction can span several short periods. The IRQ bit
+		// latches once, but every overflow clocks the next cascade stage.
+		u64 &deadline = nds.timerCycle[procnum][num];
+		const u64 period = (u64)(0x10000 - MMU.timerReload[procnum][num]) << MMU.timerMODE[procnum][num];
+		u64 overflows = 1 + (nds_timer - deadline) / period;
+		deadline += overflows * period;
+		MMU.timer[procnum][num] = MMU.timerReload[procnum][num];
+
+		for (int i = num; ; )
 		{
-			bool over = false;
-			//maybe too many checks if this is here, but we need it here for now
-			if(!MMU.timerON[procnum][i]) return;
+			if (T1ReadWord(regs, 0x102 + i*4) & 0x40)
+				NDS_makeIrq(procnum, IRQ_BIT_TIMER_0 + i);
 
-			if(MMU.timerMODE[procnum][i] == 0xFFFF)
+			++i;
+			if (i == 4 || !MMU.timerON[procnum][i] || MMU.timerMODE[procnum][i] != 0xFFFF)
+				break;
+			u16 &counter = MMU.timer[procnum][i];
+			const u32 remaining = 0x10000 - counter;
+			if (overflows < remaining)
 			{
-				++(MMU.timer[procnum][i]);
-				over = !MMU.timer[procnum][i];
+				counter += (u16)overflows;
+				break;
 			}
-			else
-			{
-				if(!first) break; //this timer isn't chained. break the chain
-				first = false;
-
-				over = true;
-				int remain = 65536 - MMU.timerReload[procnum][i];
-				int ctr=0;
-				while(nds.timerCycle[procnum][i] <= nds_timer) {
-					nds.timerCycle[procnum][i] += (remain << MMU.timerMODE[procnum][i]);
-					ctr++;
-				}
-#ifndef NDEBUG
-				if(ctr>1) {
-					printf("yikes!!!!! please report!\n");
-				}
-#endif
-			}
-
-			if(over)
-			{
-				MMU.timer[procnum][i] = MMU.timerReload[procnum][i];
-				if(T1ReadWord(regs, 0x102 + i*4) & 0x40) 
-				{
-					NDS_makeIrq(procnum, IRQ_BIT_TIMER_0 + i);
-				}
-			}
-			else
-				break; //no more chained timers to trigger. we're done here
+			const u32 reload = MMU.timerReload[procnum][i];
+			overflows -= remaining;
+			counter = (u16)(reload + overflows % (0x10000 - reload));
+			overflows = 1 + overflows / (0x10000 - reload);
 		}
 	}
 };
